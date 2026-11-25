@@ -46,6 +46,34 @@ function shortcutDigits(date: string, formatType: string): string {
   return text.replace(/\D/g, '');
 }
 
+// Cycle codes count calendar days. Both midnights are taken in UTC so the count does not depend
+// on the host zone: local midnights on either side of an offset change are not a whole number
+// of 24-hour days apart, and rounding that down would store the previous day.
+function utcMidnight(year: number, month: number, day: number) {
+  return DateTime.fromObject({ day, month, year }, { zone: 'utc' });
+}
+
+// luxonDate must be valid (callers check isValid); only its calendar day is used.
+function toCycleCode(luxonDate: DateTime, dayZeroIso: string): string {
+  const date = utcMidnight(luxonDate.year, luxonDate.month, luxonDate.day);
+  const dayZero = dayZeroIso.replace(/\D/g, '');
+  const zeroDate = utcMidnight(
+    parseInt(dayZero.slice(0, 4)),
+    parseInt(dayZero.slice(4, 6)),
+    parseInt(dayZero.slice(6, 8)),
+  );
+
+  const diffInDays = Math.abs(Math.round(zeroDate.diff(date, 'days').as('days')));
+  const thousands = Math.floor(diffInDays / 1000);
+  const dayInYear = diffInDays - (thousands * 1000);
+
+  return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
+}
+
+function fromCycleDays(dayZeroIso: string, days: number): DateTime {
+  return DateTime.fromISO(dayZeroIso, { zone: 'utc' }).plus({ days });
+}
+
 // dateFormatsMap requires a valid luxon date
 // convert to regular first using helper function below
 const dateFormatsMap = {
@@ -53,35 +81,9 @@ const dateFormatsMap = {
   EUROPEAN: 'dd-MM-yyyy',
   ISO: 'yyyy-MM-dd',
   JULIAN: 'yy-ooo',
-  NEWSHAM: (luxonDate: DateTime): string => {
-    const dayZero = NEWSHAM_DAY_ZERO.toString().replace(/\D/g, '');
-    const luxonZeroDay = DateTime.fromObject({
-      day: parseInt(dayZero.slice(6, 8)),
-      month: parseInt(dayZero.slice(4, 6)),
-      year: parseInt(dayZero.slice(0, 4)),
-    });
-
-    const diffInDays = Math.abs(luxonZeroDay.diff(luxonDate, 'days').as('days'));
-    const thousands = Math.floor(diffInDays / 1000);
-    const dayInYear = Math.floor(diffInDays - (thousands * 1000));
-
-    return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
-  },
+  NEWSHAM: (luxonDate: DateTime): string => toCycleCode(luxonDate, NEWSHAM_DAY_ZERO),
   REGULAR: 'yyyy-MM-dd',
-  THOUSAND: (luxonDate: DateTime): string => {
-    const dayZero = THOUSAND_DAY_ZERO.toString().replace(/\D/g, '');
-    const luxonZeroDay = DateTime.fromObject({
-      day: parseInt(dayZero.slice(6)),
-      month: parseInt(dayZero.slice(4, 6)),
-      year: parseInt(dayZero.slice(0, 4)),
-    });
-
-    const diffInDays = Math.abs(luxonZeroDay.diff(luxonDate, 'days').as('days'));
-    const thousands = Math.floor(diffInDays / 1000);
-    const dayInYear = Math.floor(diffInDays - (thousands * 1000));
-
-    return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
-  },
+  THOUSAND: (luxonDate: DateTime): string => toCycleCode(luxonDate, THOUSAND_DAY_ZERO),
 };
 
 export function detectFormatType(date: string, preferStandard = true, ignoreFormats: string[] = []) {
@@ -299,7 +301,7 @@ export function convertDateToRegularString(
       const dayZero = inputFormat.toUpperCase() === 'NEWSHAM'
         ? NEWSHAM_DAY_ZERO
         : THOUSAND_DAY_ZERO;
-      return toRegularString(DateTime.fromISO(dayZero).plus({ days: (cycles * 1000) + leftover }));
+      return toRegularString(fromCycleDays(dayZero, (cycles * 1000) + leftover));
     case '%b%d':
       return toRegularString(DateTime.fromFormat(dateStr, 'MMMdd'));
     case '%b%d%y':
