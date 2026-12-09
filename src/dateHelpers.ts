@@ -24,54 +24,66 @@ function padNum(input: number | string, places = 2) {
   return temp;
 }
 
-// dateFormatsMap requires Regular-like input
+const INVALID_DATE = 'INVALID DATE';
+
+// Luxon formats an impossible day (2026-02-31) as the text 'Invalid DateTime'.
+function toRegularString(luxonDate: DateTime): string {
+  return luxonDate.isValid ? luxonDate.toFormat('yyyy-MM-dd') : INVALID_DATE;
+}
+
+// Digits of a shortcut. Separators may surround them ("1-2", "12/31"), but a letter or any other
+// character means the input is not a date: stripping it and padding what is left (possibly
+// nothing) would turn a placeholder such as "n/a" into a real day.
+function isShortcutText(text: string): boolean {
+  return /^[0-9\p{P}\p{S}\s]*$/u.test(text) && /[0-9]/.test(text);
+}
+
+function shortcutDigits(date: string, formatType: string): string {
+  const text = date.toString();
+  if (!isShortcutText(text)) {
+    throw new Error(`${text} does not match '${formatType.toUpperCase()}' format or any of its shortcuts.`);
+  }
+  return text.replace(/\D/g, '');
+}
+
+// Cycle codes count calendar days. Both midnights are taken in UTC so the count does not depend
+// on the host zone: local midnights on either side of an offset change are not a whole number
+// of 24-hour days apart, and rounding that down would store the previous day.
+function utcMidnight(year: number, month: number, day: number) {
+  return DateTime.fromObject({ day, month, year }, { zone: 'utc' });
+}
+
+// luxonDate must be valid (callers check isValid); only its calendar day is used.
+function toCycleCode(luxonDate: DateTime, dayZeroIso: string): string {
+  const date = utcMidnight(luxonDate.year, luxonDate.month, luxonDate.day);
+  const dayZero = dayZeroIso.replace(/\D/g, '');
+  const zeroDate = utcMidnight(
+    parseInt(dayZero.slice(0, 4)),
+    parseInt(dayZero.slice(4, 6)),
+    parseInt(dayZero.slice(6, 8)),
+  );
+
+  const diffInDays = Math.abs(Math.round(zeroDate.diff(date, 'days').as('days')));
+  const thousands = Math.floor(diffInDays / 1000);
+  const dayInYear = diffInDays - (thousands * 1000);
+
+  return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
+}
+
+function fromCycleDays(dayZeroIso: string, days: number): DateTime {
+  return DateTime.fromISO(dayZeroIso, { zone: 'utc' }).plus({ days });
+}
+
+// dateFormatsMap requires a valid luxon date
 // convert to regular first using helper function below
 const dateFormatsMap = {
   AMERICAN: 'MM-dd-yyyy',
   EUROPEAN: 'dd-MM-yyyy',
   ISO: 'yyyy-MM-dd',
   JULIAN: 'yy-ooo',
-  NEWSHAM: (date: string): string => {
-    const temp = date.toString().replace(/\D/g, '');
-    const luxonDate = DateTime.fromObject({
-      day: parseInt(temp.slice(6, 8)),
-      month: parseInt(temp.slice(4, 6)),
-      year: parseInt(temp.slice(0, 4)),
-    });
-    const dayZero = NEWSHAM_DAY_ZERO.toString().replace(/\D/g, '');
-    const luxonZeroDay = DateTime.fromObject({
-      day: parseInt(dayZero.slice(6, 8)),
-      month: parseInt(dayZero.slice(4, 6)),
-      year: parseInt(dayZero.slice(0, 4)),
-    });
-
-    const diffInDays = Math.abs(luxonZeroDay.diff(luxonDate, 'days').as('days'));
-    const thousands = Math.floor(diffInDays / 1000);
-    const dayInYear = Math.floor(diffInDays - (thousands * 1000));
-
-    return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
-  },
+  NEWSHAM: (luxonDate: DateTime): string => toCycleCode(luxonDate, NEWSHAM_DAY_ZERO),
   REGULAR: 'yyyy-MM-dd',
-  THOUSAND: (date: string): string => {
-    const temp = date.toString().replace(/\D/g, '');
-    const luxonDate = DateTime.fromObject({
-      day: parseInt(temp.slice(6, 8)),
-      month: parseInt(temp.slice(4, 6)),
-      year: parseInt(temp.slice(0, 4)),
-    });
-    const dayZero = THOUSAND_DAY_ZERO.toString().replace(/\D/g, '');
-    const luxonZeroDay = DateTime.fromObject({
-      day: parseInt(dayZero.slice(6)),
-      month: parseInt(dayZero.slice(4, 6)),
-      year: parseInt(dayZero.slice(0, 4)),
-    });
-
-    const diffInDays = Math.abs(luxonZeroDay.diff(luxonDate, 'days').as('days'));
-    const thousands = Math.floor(diffInDays / 1000);
-    const dayInYear = Math.floor(diffInDays - (thousands * 1000));
-
-    return `${padNum(thousands)}${padNum(dayInYear, 3)}`;
-  },
+  THOUSAND: (luxonDate: DateTime): string => toCycleCode(luxonDate, THOUSAND_DAY_ZERO),
 };
 
 export function detectFormatType(date: string, preferStandard = true, ignoreFormats: string[] = []) {
@@ -138,7 +150,7 @@ export function detectFormatType(date: string, preferStandard = true, ignoreForm
     }
   }
 
-  if (preferStandard) { // still no match? check other supported shortcuts
+  if (preferStandard && isShortcutText(date.toString())) { // still no match? check other supported shortcuts
     // order preference: THOUSAND, JULIAN, NEWSHAM
     if (standardizedDate.length <= 3) {
       if (!ignoreFormats.includes('THOUSAND')) {
@@ -217,13 +229,13 @@ export function convertDateToRegularString(
   if (!date) {
     return '';
   }
-  let dateStr = date.toString().replace(/[^a-zA-Z0-9]/g, '');
+  let dateStr = date.toString().replace(/[\p{P}\p{S}\s]/gu, '');
   const dateConfigObj: DateObjectUnits = {};
   switch (inputFormat) {
     case 'AMERICAN':
     case 'American':
     case 'american':
-      if (dateStr.length !== 8) {
+      if (!/^\d{8}$/.test(dateStr)) {
         dateStr = convertShortcutDate('AMERICAN', dateStr, daysAheadAllowed).replace(/\D/g, '');
       } else if (date.length === 10 && (date[4] === '-')) {
         // regular format was entered. convert.
@@ -239,7 +251,7 @@ export function convertDateToRegularString(
     case 'EUROPEAN':
     case 'European':
     case 'european':
-      if (dateStr.length !== 8) {
+      if (!/^\d{8}$/.test(dateStr)) {
         dateStr = convertShortcutDate('European', dateStr, daysAheadAllowed).replace(/\D/g, '');
       } else if (date.length === 10 && (date[4] === '-')) {
         // regular format was entered. convert.
@@ -254,10 +266,11 @@ export function convertDateToRegularString(
       break;
     case 'ISO':
     case 'iso':
+    case 'Iso':
     case 'REGULAR':
     case 'Regular':
     case 'regular':
-      if (dateStr.length !== 8) {
+      if (!/^\d{8}$/.test(dateStr)) {
         dateStr = convertShortcutDate('REGULAR', dateStr, daysAheadAllowed).replace(/\D/g, '');
       }
       dateConfigObj.year = parseInt(dateStr.slice(0, 4));
@@ -268,7 +281,7 @@ export function convertDateToRegularString(
     case 'JULIAN':
     case 'Julian':
     case 'julian':
-      if (dateStr.length !== 5) {
+      if (!/^\d{5}$/.test(dateStr)) {
         dateStr = convertShortcutDate('JULIAN', dateStr, daysAheadAllowed).replace(/\D/g, '');
       }
       dateConfigObj.year = parseInt(`20${dateStr.slice(0, 2)}`);
@@ -280,7 +293,7 @@ export function convertDateToRegularString(
     case 'THOUSAND':
     case 'Thousand':
     case 'thousand':
-      if (dateStr.length !== 5) {
+      if (!/^\d{5}$/.test(dateStr)) {
         dateStr = convertShortcutDate(inputFormat, dateStr, daysAheadAllowed).replace(/\D/g, '');
       }
       const cycles = parseInt(dateStr.slice(0, 2));
@@ -288,34 +301,34 @@ export function convertDateToRegularString(
       const dayZero = inputFormat.toUpperCase() === 'NEWSHAM'
         ? NEWSHAM_DAY_ZERO
         : THOUSAND_DAY_ZERO;
-      return DateTime.fromISO(dayZero).plus({ days: (cycles * 1000) + leftover }).toFormat('yyyy-MM-dd');
+      return toRegularString(fromCycleDays(dayZero, (cycles * 1000) + leftover));
     case '%b%d':
-      return DateTime.fromFormat(dateStr, 'MMMdd').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMMdd'));
     case '%b%d%y':
-      return DateTime.fromFormat(dateStr, 'MMMddyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMMddyy'));
     case '%b%d%Y':
-      return DateTime.fromFormat(dateStr, 'MMMddyyyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMMddyyyy'));
     case '%d%b':
-      return DateTime.fromFormat(dateStr, 'ddMMM').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'ddMMM'));
     case '%d%b%y':
-      return DateTime.fromFormat(dateStr, 'ddMMMyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'ddMMMyy'));
     case '%d%b%Y':
-      return DateTime.fromFormat(dateStr, 'ddMMMyyyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'ddMMMyyyy'));
     case '%d-%m-%y':
     case '%d/%m/%y':
-      return DateTime.fromFormat(dateStr, 'ddMMyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'ddMMyy'));
     case '%d-%m-%Y':
     case '%d/%m/%Y':
-      return DateTime.fromFormat(dateStr, 'ddMMyyyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'ddMMyyyy'));
     case '%m-%d':
     case '%m/%d':
-      return DateTime.fromFormat(dateStr, 'MMdd').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMdd'));
     case '%m-%d-%y':
     case '%m/%d/%y':
-      return DateTime.fromFormat(dateStr, 'MMddyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMddyy'));
     case '%m-%d-%Y':
     case '%m/%d/%Y':
-      return DateTime.fromFormat(dateStr, 'MMddyyyy').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'MMddyyyy'));
     case '%j':
       return convertDateToRegularString(
         'JULIAN',
@@ -337,15 +350,15 @@ export function convertDateToRegularString(
       return convertDateToRegularString('THOUSAND', dateStr, daysAheadAllowed);
     case '%y-%m-%d':
     case '%y/%m/%d':
-      return DateTime.fromFormat(dateStr, 'yyMMdd').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'yyMMdd'));
     case '%Y-%m-%d':
     case '%Y/%m/%d':
-      return DateTime.fromFormat(dateStr, 'yyyyMMdd').toFormat('yyyy-MM-dd');
+      return toRegularString(DateTime.fromFormat(dateStr, 'yyyyMMdd'));
     default:
       return dateStr;
   }
 
-  return DateTime.fromObject(dateConfigObj).toLocal().toFormat('yyyy-MM-dd');
+  return toRegularString(DateTime.fromObject(dateConfigObj).toLocal());
 }
 
 export function convertDateToFormatType(
@@ -376,22 +389,27 @@ export function convertDateToFormatType(
   if (dateConvertedToRegular.replace(/\D/g, '').length !== 8 ||
     !(/^\d{8}$/).test(dateConvertedToRegular.replace(/\D/g, ''))) {
     // console.warn(`input '${date}' does not match inputFormat '${inputFormatType}' or any of its shortcuts.`);
-    return 'INVALID DATE';
+    return INVALID_DATE;
   }
 
   const formatter = dateFormatsMap[destinationFormatType.toUpperCase()];
   if (!formatter) {
     // console.warn(`${destinationFormatType} is not a valid date format.`);
-    return 'INVALID DATE';
+    return INVALID_DATE;
   }
 
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateConvertedToRegular)) {
-    return typeof formatter === 'string'
-      ? DateTime.fromISO(dateConvertedToRegular).toFormat(formatter)
-      : formatter(dateConvertedToRegular);
-  } else {
-    return date.toString();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateConvertedToRegular)) {
+    return INVALID_DATE;
   }
+
+  const luxonDate = DateTime.fromISO(dateConvertedToRegular);
+  if (!luxonDate.isValid) {
+    return INVALID_DATE;
+  }
+
+  return typeof formatter === 'string'
+    ? luxonDate.toFormat(formatter)
+    : formatter(luxonDate);
 };
 
 export function detectIfFutureDate(regularDate) {
@@ -485,7 +503,7 @@ export function convertShortcutDate(
   date: string,
   daysAheadAllowed?: number,
 ) {
-  const inputDate = date.toString().replace(/\D/g, '');
+  const inputDate = shortcutDigits(date, formatType);
   const currentYear = (new Date()).getFullYear();
   const currentYearEnd = currentYear.toString().slice(2);
 
@@ -544,7 +562,9 @@ export function convertShortcutDate(
             month: parseInt(inputDate.slice(0, 2)),
             day: parseInt(inputDate.slice(2)),
           });
-          return `${year.toString().slice(2)}-${ordinalDate.toFormat('ooo')}`;
+          if (ordinalDate.isValid) {
+            return `${year.toString().slice(2)}-${ordinalDate.toFormat('ooo')}`;
+          }
         }
         throw new Error(`${inputDate} does not match 'JULIAN' format or any of its shortcuts.`);
       } else if (inputDate.length === 5) {
@@ -607,11 +627,14 @@ export function convertShortcutDate(
         const regularDate = `${currentYear}-${inputDate.slice(0, 2)}-${inputDate.slice(2)}`;
         if (detectIfValidPKDate(regularDate)) {
           const year = resolveYearForYearLess(regularDate, daysAheadAllowed);
-          return convertDateToFormatType(
+          const thousandDate = convertDateToFormatType(
             'REGULAR',
             'THOUSAND',
             regularDate.replace(currentYear.toString(), year.toString()),
           );
+          if (thousandDate !== INVALID_DATE) {
+            return thousandDate;
+          }
         }
         throw new Error(`${inputDate} does not match 'THOUSAND' format or any of its shortcuts.`);
       } else if (inputDate.length === 6) {
@@ -664,27 +687,30 @@ export function convertPercentDateFormat(destinationFormat: ReportFormats | 'def
     regularDate = `${regularDate.slice(0, 4)}-${regularDate.slice(4, 6)}-${regularDate.slice(6)}`;
   }
 
-  if (!detectIfValidPKDate(regularDate)) {
+  // fromISO (and so detectIfValidPKDate) also accepts ordinal and week dates such as 4969104.
+  const luxonDate = DateTime.fromFormat(regularDate, 'yyyy-MM-dd');
+  if (!luxonDate.isValid) {
     throw new Error(`${date} does not match ${destinationFormat} format or any of its shortcuts.`);
   }
+  regularDate = luxonDate.toFormat('yyyy-MM-dd');
 
   switch (destinationFormat.replace(/\s/g, '').replace(/\,/g, '')) {
     case '%b%d':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('MMMdd');
+      return luxonDate.toFormat('MMMdd');
     case '%b%d%y':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('MMMdd,yy');
+      return luxonDate.toFormat('MMMdd,yy');
     case '%b%d%Y':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('MMMdd,yyyy');
+      return luxonDate.toFormat('MMMdd,yyyy');
     case '%d%b':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('ddMMM');
+      return luxonDate.toFormat('ddMMM');
     case '%d%b%y':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('ddMMMyy');
+      return luxonDate.toFormat('ddMMMyy');
     case '%d%b%Y':
-      return DateTime.fromFormat(regularDate, 'yyyy-MM-dd').toFormat('ddMMMyyyy');
+      return luxonDate.toFormat('ddMMMyyyy');
     case '%d-%m-%y':
-      return convertDateToFormatType('REGULAR', 'EUROPEAN', regularDate).slice(0, 9);
+      return luxonDate.toFormat('dd-MM-yy');
     case '%d/%m/%y':
-      return convertDateToFormatType('REGULAR', 'EUROPEAN', regularDate).slice(0, 9).replace(/\-/g, '/');
+      return luxonDate.toFormat('dd/MM/yy');
     case '%d-%m-%Y':
       return convertDateToFormatType('REGULAR', 'EUROPEAN', regularDate);
     case '%d/%m/%Y':
@@ -694,9 +720,9 @@ export function convertPercentDateFormat(destinationFormat: ReportFormats | 'def
     case '%m/%d':
       return convertDateToFormatType('REGULAR', 'AMERICAN', regularDate).slice(0, 5).replace(/\-/g, '/');
     case '%m-%d-%y':
-      return convertDateToFormatType('REGULAR', 'AMERICAN', regularDate).slice(0, 9);
+      return luxonDate.toFormat('MM-dd-yy');
     case '%m/%d/%y':
-      return convertDateToFormatType('REGULAR', 'AMERICAN', regularDate).slice(0, 9).replace(/\-/g, '/');
+      return luxonDate.toFormat('MM/dd/yy');
     case '%m-%d-%Y':
       return convertDateToFormatType('REGULAR', 'AMERICAN', regularDate);
     case '%m/%d/%Y':
